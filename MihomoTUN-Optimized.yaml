@@ -1,0 +1,478 @@
+# >>=====================================<<
+# ||                                     ||
+# ||    Mihomo TUN 优化版 (国内增强)      ||
+# ||                                     ||
+# >>=====================================<<
+# 名称: MihomoTUN-Optimized
+# 描述: 基于 MihomoTUN 优化，重点提升国内网站/应用访问体验
+# 版本: v1.1
+# 适用: Mihomo (Clash Meta) 核心 ≥ 1.19.x
+# 优化点:
+#   1. DNS 国内域名走国内 DoH，CDN 命中最优节点
+#   2. fake-ip-filter 覆盖 China/Direct/Private 规则集
+#   3. LocationDKS 规则集：抖音/快手/小红书强制直连
+#   4. QUIC 阻断排除国内 IP，国内 App QUIC 不受影响
+#   5. 进程级规则补充：微信/支付宝/抖音等国内高频 App
+#   6. TUN mixed 栈 + IPv6 支持
+#   7. 直连节点 ipv4-prefer 避免 IPv6 回退延迟
+# 说明: 在 proxy-providers 中加入您的机场订阅链接即可使用
+
+# ==================== 锚点配置 ====================
+
+# 代理提供者模板
+BaseProvider: &BaseProvider
+  type: http
+  interval: 86400
+  proxy: DIRECT
+  health-check:
+    enable: true
+    url: "https://www.google.com/generate_204"
+    interval: 300
+  filter: '^(?!.*(群|邀请|返利|循环|官网|客服|网站|网址|获取|订阅|流量|到期|机场|下次|版本|官址|备用|过期|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|国内|地址|频道|无法|说明|使用|提示|特别|访问|支持|教程|关注|更新|作者|加入|USE|USED|TOTAL|EXPIRE|EMAIL|Panel|Channel|Author))'
+
+# 策略组类型模板
+BaseFB: &BaseFB {type: fallback, interval: 200, lazy: true, empty-fallback: REJECT, url: "https://www.google.com/generate_204"}
+BaseCH: &BaseCH {type: load-balance, interval: 200, lazy: true, empty-fallback: REJECT, url: "https://www.google.com/generate_204", strategy: consistent-hashing, hidden: true}
+BaseCR: &BaseCR {type: load-balance, interval: 200, lazy: true, empty-fallback: REJECT, url: "https://www.google.com/generate_204", strategy: round-robin, hidden: true}
+BaseUT: &BaseUT {type: url-test, interval: 200, lazy: true, empty-fallback: REJECT, url: "https://www.google.com/generate_204", hidden: true}
+
+# 节点筛选正则
+FilterHK: &FilterHK '(?i)(港|HK|Hong|HKG)'
+FilterSG: &FilterSG '(?i)(坡|SG|Sing|SIN|XSP|Singapore)'
+FilterJP: &FilterJP '(?i)(日|JP|Japan|NRT|HND|KIX|FUK)'
+FilterKR: &FilterKR '(?i)(韩|KR|KOR|Korea|Seoul|South)'
+FilterUS: &FilterUS '(?i)(美|US|USA|JFK|LAX|SFO|ORD|SEA|IAD)'
+FilterTW: &FilterTW '(?i)(台|TW|Tai|TPE|TSA|KHH)'
+FilterUK: &FilterUK '(?i)(英|UK|London|Kingdom|LHR|LGW)'
+FilterEU: &FilterEU '(?i)(德|法|荷|瑞|西|意|比|奥|芬|丹|波兰|🇩🇪|🇫🇷|🇳🇱|🇸🇪|🇪🇸|🇮🇹|CDG|FRA|AMS|MAD|FCO)'
+FilterOT: &FilterOT '^(?!.*(DIRECT|直接连接|美|港|坡|台|新|日|韩|英|德|法|荷|🇭🇰|🇹🇼|🇸🇬|🇯🇵|🇰🇷|🇺🇸|🇬🇧|HK|TW|SG|JP|KR|US|GB|HKG|TPE|SIN|NRT|LAX|SFO|JFK|LHR|CDG|FRA|AMS))'
+FilterAL: &FilterAL '^(?!.*(DIRECT|直接连接|群|邀请|返利|循环|官网|客服|网站|网址|获取|订阅|流量|到期|机场|下次|版本|官址|备用|过期|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|国内|地址|频道|无法|说明|使用|提示|特别|访问|支持|教程|关注|更新|作者|加入|USE|USED|TOTAL|EXPIRE|EMAIL|Panel|Channel|Author))'
+
+# 策略组代理列表模板
+# SelectFB 不含"默认代理"，专用于默认代理组，避免自引用循环
+SelectFB: &SelectFB {type: select, proxies: [故障转移, 香港策略, 狮城策略, 日本策略, 韩国策略, 美国策略, 台湾策略, 欧盟策略, 冷门自选, 全球手动, 直接连接]}
+SelectPY: &SelectPY {type: select, proxies: [默认代理, 故障转移, 香港策略, 狮城策略, 日本策略, 韩国策略, 美国策略, 台湾策略, 欧盟策略, 冷门自选, 全球手动, 直接连接]}
+SelectDC: &SelectDC {type: select, proxies: [直接连接, 默认代理, 故障转移, 香港策略, 狮城策略, 日本策略, 韩国策略, 美国策略, 台湾策略, 欧盟策略, 冷门自选, 全球手动]}
+SelectUS: &SelectUS {type: select, proxies: [美国策略, 默认代理, 故障转移, 香港策略, 狮城策略, 日本策略, 韩国策略, 台湾策略, 欧盟策略, 冷门自选, 全球手动, 直接连接]}
+SelectSG: &SelectSG {type: select, proxies: [狮城策略, 默认代理, 故障转移, 香港策略, 日本策略, 韩国策略, 美国策略, 台湾策略, 欧盟策略, 冷门自选, 全球手动, 直接连接]}
+
+# ==================== 代理提供者 ====================
+# 请将下方 url 替换为您的机场订阅链接
+proxy-providers:
+  优质服务商:
+    <<: *BaseProvider
+    url: "在此填入您的订阅链接"
+    override:
+      additional-prefix: "[优] "
+  备用服务商:
+    <<: *BaseProvider
+    url: "在此填入您的备用订阅链接"
+    override:
+      additional-prefix: "[备] "
+
+# ==================== 直连节点 ====================
+# 提供 IPv4 优先 / IPv6 优先 / 双栈三种直连模式，按需选用
+proxies:
+  - {name: "直连-IPv4优先", type: direct, ip-version: ipv4-prefer}
+  - {name: "直连-IPv6优先", type: direct, ip-version: ipv6-prefer}
+  - {name: "直连-双栈", type: direct}
+
+# ==================== 核心配置 ====================
+mode: rule
+mixed-port: 7893
+redir-port: 7892
+tproxy-port: 7895
+ipv6: true                          # 开启 IPv6，国内运营商 IPv6 覆盖已很完善
+allow-lan: true
+unified-delay: true
+tcp-concurrent: true
+log-level: warning
+bind-address: "*"
+find-process-mode: "always"         # 开启进程识别，支持 PROCESS-NAME 规则
+keep-alive-interval: 15
+keep-alive-idle: 600
+
+# 认证配置（可选，按需修改）
+authentication:
+  - mihomo:yourpassword
+skip-auth-prefixes:
+  - 127.0.0.1/8
+  - ::1/128
+  - 192.168.0.0/16
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+
+# 实验性功能
+experimental:
+  quic-go-disable-gso: true
+
+# 管理面板
+external-ui-url: https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip
+external-ui-name: zashboard
+external-ui: ui
+external-controller: 127.0.0.1:9090
+secret: your_secret_here
+
+# 配置存储
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+# ==================== TUN 模式 ====================
+tun:
+  enable: true
+  stack: mixed                      # mixed 兼顾性能与兼容性，优于 system
+  dns-hijack:
+    - "any:53"
+    - "tcp://any:53"
+  auto-route: true
+  auto-redirect: true
+  auto-detect-interface: true
+  strict-route: false
+  # device: mihomo                 # Nikki 用户取消注释改为 nikki
+
+# ==================== 流量嗅探 ====================
+sniffer:
+  enable: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+  skip-domain:
+    - "Mijia Cloud"
+    - "+.push.apple.com"
+
+# ==================== DNS 配置（核心优化） ====================
+# 优化重点：国内域名走国内 DoH，确保 CDN 命中最优节点
+dns:
+  enable: true
+  ipv6: true
+  listen: "0.0.0.0:1053"
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-range-v6: "fc00::/18"
+  cache-algorithm: arc
+  use-hosts: true
+  use-system-hosts: true
+  respect-rules: true
+
+  # fake-ip-filter：国内域名必须拿真实 IP，不走 fake-ip
+  # 覆盖 China/Direct/Private 规则集 + 常用需真实 IP 的域名
+  fake-ip-filter:
+    - "rule-set:Direct"
+    - "rule-set:Private"
+    - "rule-set:China"
+    - "rule-set:LocationDKS"
+    - "+.lan"
+    - "+.local"
+    - "+.localhost"
+    - "+.miwifi.com"
+    - "+.docker.io"
+    - "+.market.xiaomi.com"
+    - "+.push.apple.com"
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "dns.msftncsi.com"
+    - "localhost.ptlogin2.qq.com"
+    - "localhost.sec.qq.com"
+    - "+.stun.*.*"
+    - "+.stun.*.*.*"
+    - "+.stun.*.*.*.*"
+    - "+.stun.*.*.*.*.*"
+    - "+.pub.3gppnetwork.org"
+    - "+.bing.com"
+    - "time.*.com"
+    - "ntp.*.com"
+
+  # 引导 DNS：解析 DoH/DoT 服务器自身域名（必须是纯 IP 地址）
+  default-nameserver:
+    - tls://223.5.5.5
+    - tls://223.6.6.6
+    - tls://119.29.29.29
+
+  # 默认 DNS：国外域名走国外 DoH
+  nameserver:
+    - "https://cloudflare-dns.com/dns-query"
+    - "https://dns.google/dns-query"
+
+  # 直连路径 DNS：国内 DoH（直连流量首选）
+  direct-nameserver:
+    - "system"
+    - "https://dns.alidns.com/dns-query"
+    - "https://doh.pub/dns-query"
+
+  # 代理服务器域名解析：必须用国内 DNS 防循环
+  proxy-server-nameserver:
+    - "https://dns.alidns.com/dns-query"
+    - "https://doh.pub/dns-query"
+
+  # 按规则集绑定 DNS 上游（核心优化）
+  # 国内规则集 → 国内 DoH，确保 CDN 调度最优
+  nameserver-policy:
+    "rule-set:Advertising,AWAvenueAds": rcode://success
+    "rule-set:Direct,Private,China,AppleCN,LocationDKS":
+      - "https://dns.alidns.com/dns-query"
+      - "https://doh.pub/dns-query"
+    "rule-set:Speedtest,Twitter,Telegram,SocialMedia,NewsMedia,Games,Crypto,Emby,Netflix,YouTube,Streaming,Apple,Google,Microsoft,Proxy":
+      - "https://dns.google/dns-query"
+      - "https://cloudflare-dns.com/dns-query"
+
+# Hosts 映射（按需修改）
+hosts:
+  miwifi.com: 192.168.31.1
+  "dns.alidns.com": ["223.5.5.5", "223.6.6.6"]
+  "doh.pub": ["1.12.12.12", "120.53.53.53"]
+  "dns.cloudflare.com": ["1.1.1.1", "1.0.0.1"]
+  "dns.google": ["8.8.8.8", "8.8.4.4"]
+  "services.googleapis.cn": ["services.googleapis.com"]
+  # 屏蔽哔哩哔哩 PCDN，解决视频卡顿
+  "+.mcdn.bilivideo.com": ["0.0.0.0"]
+  "+.mcdn.bilivideo.cn": ["0.0.0.0"]
+
+# NTP 时间同步
+ntp:
+  enable: true
+  write-to-system: false
+  server: "ntp.aliyun.com"
+  port: 123
+  interval: 60
+
+# ==================== 代理策略组 ====================
+proxy-groups:
+  # ===== 主要策略组 =====
+  - {name: 默认代理,     <<: *SelectFB, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Static.png}
+  - {name: 故障转移,     <<: *BaseFB, proxies: [香港策略, 狮城策略, 日本策略, 韩国策略, 美国策略, 台湾策略, 欧盟策略, 全球手动, 冷门自选, 直接连接], icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/ULB.png}
+  - {name: 国外流量,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Global.png}
+  - {name: 国内流量,     <<: *SelectDC, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/China.png}
+  - {name: 兜底流量,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Final.png}
+  - name: 直接连接
+    type: select
+    proxies: [直连-IPv4优先, 直连-IPv6优先, 直连-双栈, DIRECT]
+    icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Direct.png
+
+  # ===== 功能策略组 =====
+  - {name: 网络测试,     <<: *SelectPY, include-all: true, filter: *FilterAL, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Speedtest.png}
+  - {name: 抖快书定位,   type: select, proxies: [直接连接, 香港策略, 台湾策略, 狮城策略, 日本策略, 韩国策略, 美国策略, 欧盟策略], icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Null_Nation.png}
+
+  # ===== 媒体服务 =====
+  - {name: Emby服,       <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Emby.png}
+  - {name: 油管视频,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/YouTube.png}
+  - {name: 奈飞视频,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Netflix.png}
+  - {name: 迪士尼+,      <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Disney.png}
+  - {name: 国际媒体,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/DomesticMedia.png}
+  - {name: Spotify,      <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Spotify.png}
+  - {name: TikTok,       <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/TikTok.png}
+
+  # ===== 社交平台 =====
+  - {name: 电报消息,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Telegram_X.png}
+  - {name: 推特社交,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/X.png}
+  - {name: 社交平台,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/PBS.png}
+  - {name: 新闻媒体,     <<: *SelectUS, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Apple_News.png}
+
+  # ===== 商业服务 =====
+  - {name: 人工智能,     <<: *SelectUS, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/AI.png}
+  - {name: 货币平台,     <<: *SelectSG, icon: https://raw.githubusercontent.com/Orz-3/mini/master/Alpha/Bitcloud.png}
+  - {name: 游戏平台,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Game.png}
+  - {name: Github,       <<: *SelectPY, icon: https://raw.githubusercontent.com/lige47/QuanX-icon-rule/main/icon/04ProxySoft/github(1).png}
+  - {name: 微软服务,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Microsoft.png}
+  - {name: 谷歌服务,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Google_Search.png}
+  - {name: 苹果服务,     <<: *SelectPY, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Apple.png}
+
+  # ===== 地区策略组 =====
+  - {name: 香港策略, type: select, proxies: [香港自动, 香港均衡-散列, 香港均衡-轮询], include-all: true, filter: *FilterHK, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Hong_Kong.png}
+  - {name: 台湾策略, type: select, proxies: [台湾自动, 台湾均衡-散列, 台湾均衡-轮询], include-all: true, filter: *FilterTW, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Taiwan.png}
+  - {name: 狮城策略, type: select, proxies: [狮城自动, 狮城均衡-散列, 狮城均衡-轮询], include-all: true, filter: *FilterSG, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Singapore.png}
+  - {name: 日本策略, type: select, proxies: [日本自动, 日本均衡-散列, 日本均衡-轮询], include-all: true, filter: *FilterJP, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Japan.png}
+  - {name: 韩国策略, type: select, proxies: [韩国自动, 韩国均衡-散列, 韩国均衡-轮询], include-all: true, filter: *FilterKR, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Korea.png}
+  - {name: 美国策略, type: select, proxies: [美国自动, 美国均衡-散列, 美国均衡-轮询], include-all: true, filter: *FilterUS, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/United_States.png}
+  - {name: 欧盟策略, type: select, proxies: [欧盟自动, 欧盟均衡-散列, 欧盟均衡-轮询], include-all: true, filter: *FilterEU, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/European_Union.png}
+
+  # ===== 其他策略组 =====
+  - {name: 冷门自选, type: select, include-all: true, filter: *FilterOT, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Europe_Map.png}
+  - {name: 全球手动, type: select, include-all: true, filter: *FilterAL, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Clubhouse.png}
+
+  # ===== 自动测速组 =====
+  - {name: 香港自动, <<: *BaseUT, include-all: true, filter: *FilterHK, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Auto.png}
+  - {name: 台湾自动, <<: *BaseUT, include-all: true, filter: *FilterTW, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Auto.png}
+  - {name: 狮城自动, <<: *BaseUT, include-all: true, filter: *FilterSG, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Auto.png}
+  - {name: 日本自动, <<: *BaseUT, include-all: true, filter: *FilterJP, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Auto.png}
+  - {name: 韩国自动, <<: *BaseUT, include-all: true, filter: *FilterKR, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Auto.png}
+  - {name: 美国自动, <<: *BaseUT, include-all: true, filter: *FilterUS, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Auto.png}
+  - {name: 欧盟自动, <<: *BaseUT, include-all: true, filter: *FilterEU, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Auto.png}
+
+  # ===== 负载均衡-散列 =====
+  - {name: 香港均衡-散列, <<: *BaseCH, include-all: true, filter: *FilterHK, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin_1.png}
+  - {name: 台湾均衡-散列, <<: *BaseCH, include-all: true, filter: *FilterTW, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin_1.png}
+  - {name: 狮城均衡-散列, <<: *BaseCH, include-all: true, filter: *FilterSG, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin_1.png}
+  - {name: 日本均衡-散列, <<: *BaseCH, include-all: true, filter: *FilterJP, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin_1.png}
+  - {name: 韩国均衡-散列, <<: *BaseCH, include-all: true, filter: *FilterKR, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin_1.png}
+  - {name: 美国均衡-散列, <<: *BaseCH, include-all: true, filter: *FilterUS, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin_1.png}
+  - {name: 欧盟均衡-散列, <<: *BaseCH, include-all: true, filter: *FilterEU, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin_1.png}
+
+  # ===== 负载均衡-轮询 =====
+  - {name: 香港均衡-轮询, <<: *BaseCR, include-all: true, filter: *FilterHK, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin.png}
+  - {name: 台湾均衡-轮询, <<: *BaseCR, include-all: true, filter: *FilterTW, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin.png}
+  - {name: 狮城均衡-轮询, <<: *BaseCR, include-all: true, filter: *FilterSG, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin.png}
+  - {name: 日本均衡-轮询, <<: *BaseCR, include-all: true, filter: *FilterJP, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin.png}
+  - {name: 韩国均衡-轮询, <<: *BaseCR, include-all: true, filter: *FilterKR, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin.png}
+  - {name: 美国均衡-轮询, <<: *BaseCR, include-all: true, filter: *FilterUS, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin.png}
+  - {name: 欧盟均衡-轮询, <<: *BaseCR, include-all: true, filter: *FilterEU, icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Round_Robin.png}
+
+# ==================== 规则路由（优化版） ====================
+rules:
+  # ===== 进程级规则：国内高频 App 强制直连 =====
+  # 微信
+  - PROCESS-NAME,com.tencent.mm,直接连接
+  - PROCESS-NAME,WeChat,直接连接
+  # 支付宝
+  - PROCESS-NAME,com.eg.android.AlipayGphone,直接连接
+  - PROCESS-NAME,Alipay,直接连接
+  # 抖音
+  - PROCESS-NAME,com.ss.android.ugc.aweme,直接连接
+  - PROCESS-NAME,com.ss.android.ugc.aweme.lite,直接连接
+  # 小红书
+  - PROCESS-NAME,com.xingin.xhs,直接连接
+  - PROCESS-NAME,com.xingin.xiaohongshu,直接连接
+  # 快手
+  - PROCESS-NAME,com.smile.gifmaker,直接连接
+  - PROCESS-NAME,com.kuaishou.nebula,直接连接
+  # 淘宝 / 京东 / 拼多多
+  - PROCESS-NAME,com.taobao.taobao,直接连接
+  - PROCESS-NAME,com.jingdong.app.mall,直接连接
+  - PROCESS-NAME,com.xunmeng.pinduoduo,直接连接
+  # 美团 / 饿了么
+  - PROCESS-NAME,com.sankuai.meituan,直接连接
+  - PROCESS-NAME,me.ele,直接连接
+  # 高德 / 百度地图
+  - PROCESS-NAME,com.autonavi.minimap,直接连接
+  - PROCESS-NAME,com.baidu.BaiduMap,直接连接
+  # 哔哩哔哩
+  - PROCESS-NAME,tv.danmaku.bili,直接连接
+  - PROCESS-NAME,com.bilibili.app.in,直接连接
+  # 网易云音乐 / QQ 音乐
+  - PROCESS-NAME,com.netease.cloudmusic,直接连接
+  - PROCESS-NAME,com.tencent.qqmusic,直接连接
+
+  # ===== 拦截规则 =====
+  - RULE-SET,Tracking,REJECT
+  - RULE-SET,AWAvenueAds,REJECT
+  - RULE-SET,Advertising,REJECT
+  # QUIC 阻断：仅阻断非中国 IP 的 QUIC，国内 App QUIC 不受影响
+  - AND,((DST-PORT,443),(NETWORK,UDP),(NOT,((GEOIP,CN,no-resolve)))),REJECT
+
+  # ===== 域名规则 =====
+  # 国内应用优先匹配直连
+  - RULE-SET,LocationDKS,抖快书定位
+  - RULE-SET,Private,直接连接
+  - RULE-SET,Direct,直接连接
+  - RULE-SET,XPTV,直接连接
+  - RULE-SET,Download,直接连接
+  - RULE-SET,AppleCN,直接连接
+
+  # 国外分流
+  - RULE-SET,AI,人工智能
+  - DOMAIN-KEYWORD,speedtest,网络测试
+  - RULE-SET,Speedtest,网络测试
+  - RULE-SET,Twitter,推特社交
+  - RULE-SET,Telegram,电报消息
+  - RULE-SET,SocialMedia,社交平台
+  - RULE-SET,NewsMedia,新闻媒体
+  - DOMAIN-SUFFIX,steamserver.net,DIRECT
+  - RULE-SET,Games,游戏平台
+  - RULE-SET,Crypto,货币平台
+  - RULE-SET,Emby,Emby服
+  - RULE-SET,Netflix,奈飞视频
+  - RULE-SET,Disney,迪士尼+
+  - RULE-SET,Spotify,Spotify
+  - RULE-SET,TikTok,TikTok
+  - RULE-SET,YouTube,油管视频
+  - RULE-SET,Streaming,国际媒体
+  - RULE-SET,Apple,苹果服务
+  - RULE-SET,Google,谷歌服务
+  - RULE-SET,github,Github
+  - RULE-SET,Microsoft,微软服务
+  - RULE-SET,Proxy,国外流量
+  - RULE-SET,China,国内流量
+
+  # ===== IP 规则 =====
+  - RULE-SET,AdvertisingIP,REJECT,no-resolve
+  - RULE-SET,PrivateIP,直接连接,no-resolve
+  - RULE-SET,XPTVIP,直接连接,no-resolve
+  - RULE-SET,AIIP,人工智能,no-resolve
+  - RULE-SET,TelegramIP,电报消息,no-resolve
+  - RULE-SET,SocialMediaIP,社交平台,no-resolve
+  - RULE-SET,EmbyIP,Emby服,no-resolve
+  - RULE-SET,NetflixIP,奈飞视频,no-resolve
+  - RULE-SET,StreamingIP,国际媒体,no-resolve
+  - RULE-SET,GoogleIP,谷歌服务,no-resolve
+  - RULE-SET,ProxyIP,国外流量,no-resolve
+  - RULE-SET,ChinaIP,国内流量,no-resolve
+
+  # ===== GeoIP 兜底 =====
+  - GEOIP,CN,直接连接,no-resolve
+
+  # ===== 最终兜底 =====
+  - MATCH,兜底流量
+
+# ==================== 规则集 ====================
+BehaviorDN: &BehaviorDN {type: http, behavior: domain, format: mrs, interval: 86400}
+BehaviorDY: &BehaviorDY {type: http, behavior: domain, format: yaml, interval: 86400}
+BehaviorIP: &BehaviorIP {type: http, behavior: ipcidr, format: mrs, interval: 86400}
+ClassicalText: &ClassicalText {type: http, interval: 86400, behavior: classical, format: text}
+ClassicalYaml: &ClassicalYaml {type: http, behavior: classical, interval: 3600, format: yaml, proxy: DIRECT}
+
+rule-providers:
+  # ===== 域名规则 =====
+  Tracking:       {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Tracking.mrs}
+  Advertising:    {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Advertising.mrs}
+  Direct:         {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Direct.mrs}
+  LocationDKS:    {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/LocationDKS.mrs}
+  Private:        {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Private.mrs}
+  Download:       {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Download.mrs}
+  Speedtest:      {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Speedtest.mrs}
+  AI:             {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/AI.mrs}
+  Telegram:       {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Telegram.mrs}
+  Twitter:        {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Twitter.mrs}
+  SocialMedia:    {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/SocialMedia.mrs}
+  NewsMedia:      {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/NewsMedia.mrs}
+  Games:          {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Games.mrs}
+  Crypto:         {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Crypto.mrs}
+  Netflix:        {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Netflix.mrs}
+  Disney:         {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Disney.mrs}
+  YouTube:        {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/YouTube.mrs}
+  Spotify:        {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Spotify.mrs}
+  TikTok:         {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/TikTok.mrs}
+  XPTV:           {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/XPTV.mrs}
+  Emby:           {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Emby.mrs}
+  Streaming:      {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Streaming.mrs}
+  AppleCN:        {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/AppleCN.mrs}
+  Apple:          {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Apple.mrs}
+  Google:         {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Google.mrs}
+  Microsoft:      {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Microsoft.mrs}
+  Proxy:          {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/Proxy.mrs}
+  China:          {<<: *BehaviorDN, url: https://github.com/666OS/rules/raw/release/mihomo/domain/China.mrs}
+
+  # ===== IP 规则 =====
+  AdvertisingIP:  {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/Advertising.mrs}
+  PrivateIP:      {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/Private.mrs}
+  AIIP:           {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/AI.mrs}
+  TelegramIP:     {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/Telegram.mrs}
+  SocialMediaIP:  {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/SocialMedia.mrs}
+  XPTVIP:         {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/XPTV.mrs}
+  EmbyIP:         {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/Emby.mrs}
+  NetflixIP:      {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/Netflix.mrs}
+  StreamingIP:    {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/Streaming.mrs}
+  GoogleIP:       {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/Google.mrs}
+  ProxyIP:        {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/Proxy.mrs}
+  ChinaIP:        {<<: *BehaviorIP, url: https://github.com/666OS/rules/raw/release/mihomo/ip/China.mrs}
+
+  # ===== 广告规则 =====
+  AWAvenueAds:    {<<: *BehaviorDY, url: https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Clash.yaml}
+  # ===== GitHub 规则 =====
+  github:         {<<: *ClassicalYaml, url: https://rule.kelee.one/Clash/GitHub.yaml}
+
+# ==================== EOF ====================
